@@ -7,8 +7,8 @@ and no sockets are used.
 import unittest
 
 from game.fsm import (
-    INTERMISSION_SECONDS, PLAYER_1, PLAYER_2, TURN_LIMIT_SECONDS, GameFSM,
-    State,
+    INTERMISSION_SECONDS, PLAYER_1, PLAYER_2, RECONNECT_GRACE_SECONDS,
+    TURN_LIMIT_SECONDS, GameFSM, State,
 )
 from protocol.messages import make_connect, make_disconnect, make_move
 
@@ -117,7 +117,7 @@ class TransitionTests(FSMTestBase):
 
     def test_T9_drop_right_after_start_is_forfeit(self):
         self.seat_both()
-        out = self.fsm.handle_disconnect(C2)
+        out = self.fsm.handle_disconnect(C2, forfeit=True)
         over = payloads(out, "GAME_OVER")[0]
         self.assertEqual((over["result"], over["winner"]),
                          ("FORFEIT", PLAYER_1))
@@ -149,7 +149,7 @@ class TransitionTests(FSMTestBase):
     def test_T13_T20_T19_disconnect_mid_game(self):
         self.seat_both()
         self.move(C1, PLAYER_1, 0, 2)
-        out = self.fsm.handle_disconnect(C2)
+        out = self.fsm.handle_disconnect(C2, forfeit=True)
         self.assertEqual(types(out), [(C1, "GAME_OVER")])
         self.assertTrue(out[0].close_after)
         over = out[0].message["payload"]
@@ -238,7 +238,7 @@ class TransitionTests(FSMTestBase):
     def test_T22_leave_during_intermission(self):
         self.seat_both()
         self.p1_wins_top_row()
-        out = self.fsm.handle_disconnect(C1)
+        out = self.fsm.handle_disconnect(C1, forfeit=True)
         self.assertEqual(types(out), [(C2, "GAME_OVER")])
         over = out[0].message["payload"]
         self.assertEqual(over["result"], "FORFEIT")
@@ -262,7 +262,7 @@ class TransitionTests(FSMTestBase):
 
 
 class EdgeCaseTests(FSMTestBase):
-    """fsm_specification.md section 6 scenarios not covered above."""
+    """sprint_1_fsm.md section 6 scenarios not covered above."""
 
     def test_turn_timeout_forfeits_and_closes_loser(self):
         self.seat_both()
@@ -341,7 +341,7 @@ class EdgeCaseTests(FSMTestBase):
 
     def test_new_series_after_cleanup(self):
         self.seat_both()
-        self.fsm.handle_disconnect(C2)
+        self.fsm.handle_disconnect(C2, forfeit=True)
         self.fsm.handle_connect("c4", make_connect("Dan"))
         out = self.fsm.handle_connect("c5", make_connect("Eve"))
         p1 = payloads(out, "GAME_START")[0]
@@ -363,6 +363,128 @@ class EdgeCaseTests(FSMTestBase):
         self.assertEqual(over["round"], 2)
         self.assertEqual(over["scores"],
                          {PLAYER_1: 1, PLAYER_2: 1, "draws": 0})
+
+
+class ReconnectTests(FSMTestBase):
+    """Sprint 5: stateful disconnect and reconnect (T24 to T28)."""
+
+    def mid_game(self):
+        """Seat both, play two moves, so there is real state to keep."""
+        self.seat_both()
+        self.move(C1, PLAYER_1, 0, 0)
+        self.move(C2, PLAYER_2, 1, 1)
+
+    def test_T25_abrupt_drop_holds_state(self):
+        self.mid_game()
+        board = [row[:] for row in self.fsm.board]
+        out = self.fsm.handle_disconnect(C1)
+        self.assertEqual(types(out), [(C2, "PLAYER_STATUS")])
+        status = out[0].message["payload"]
+        self.assertEqual(status["status"], "TEMPORARILY_DISCONNECTED")
+        self.assertEqual(status["alias"], "Alice")
+        self.assertEqual(status["grace_seconds"], 60)
+        self.assertFalse(out[0].close_after)
+        self.assertIs(self.fsm.state, State.PLAYER_TURN)
+        self.assertEqual(self.fsm.board, board)
+        self.assertEqual(self.fsm.active_player, PLAYER_1)
+        self.assertIsNone(self.fsm.seats[PLAYER_1])
+        self.assertIsNone(self.fsm.turn_deadline)
+        self.assertEqual(self.fsm.next_deadline(),
+                         self.clock.now + RECONNECT_GRACE_SECONDS)
+
+    def test_T24_same_alias_resumes(self):
+        self.mid_game()
+        self.fsm.handle_disconnect(C1)
+        self.clock.now += 20
+        out = self.fsm.handle_connect("c9", make_connect("Alice"))
+        self.assertEqual(types(out), [("c9", "STATE_RESUME"),
+                                      (C2, "PLAYER_STATUS"),
+                                      (C2, "STATE_UPDATE")])
+        resume = out[0].message["payload"]
+        self.assertEqual(resume["your_id"], PLAYER_1)
+        self.assertEqual(resume["your_mark"], "X")
+        self.assertEqual(resume["opponent_alias"], "Bob")
+        self.assertEqual(resume["board"][0][0], "X")
+        self.assertEqual(resume["board"][1][1], "O")
+        self.assertEqual(resume["active_player"], PLAYER_1)
+        self.assertEqual(resume["move_number"], 2)
+        self.assertTrue(resume["opponent_connected"])
+        self.assertEqual(out[1].message["payload"]["status"], "RECONNECTED")
+        self.assertEqual(self.fsm.seats[PLAYER_1], "c9")
+        self.assertEqual(self.fsm.away, {})
+        self.assertEqual(self.fsm.turn_deadline,
+                         self.clock.now + TURN_LIMIT_SECONDS)
+        # Play continues on the new connection.
+        out = self.move("c9", PLAYER_1, 2, 2)
+        self.assertEqual(payloads(out, "STATE_UPDATE")[0]["move_number"], 3)
+
+    def test_scores_survive_reconnect(self):
+        self.seat_both()
+        self.p1_wins_top_row()
+        self.clock.now += INTERMISSION_SECONDS
+        self.fsm.handle_tick(self.clock.now)      # round 2 starts
+        self.fsm.handle_disconnect(C2)
+        out = self.fsm.handle_connect("c9", make_connect("Bob"))
+        resume = out[0].message["payload"]
+        self.assertEqual(resume["round"], 2)
+        self.assertEqual(resume["scores"],
+                         {PLAYER_1: 1, PLAYER_2: 0, "draws": 0})
+        self.assertEqual(resume["your_mark"], "X")  # marks swapped in round 2
+
+    def test_T26_move_rejected_while_paused(self):
+        self.mid_game()
+        self.fsm.handle_disconnect(C2)
+        out = self.move(C1, PLAYER_1, 2, 2)
+        self.assertEqual(payloads(out, "ERROR")[0]["code"], "OPPONENT_AWAY")
+        self.assertEqual(self.fsm.board[2][2], "-")
+
+    def test_T27_grace_expiry_forfeits(self):
+        self.mid_game()
+        self.fsm.handle_disconnect(C1)
+        self.clock.now += RECONNECT_GRACE_SECONDS - 1
+        self.assertEqual(self.fsm.handle_tick(self.clock.now), [])
+        self.clock.now += 1
+        out = self.fsm.handle_tick(self.clock.now)
+        self.assertEqual(types(out), [(C2, "GAME_OVER")])
+        over = out[0].message["payload"]
+        self.assertEqual((over["result"], over["winner"]),
+                         ("FORFEIT", PLAYER_2))
+        self.assertIn("did not reconnect", over["reason"])
+        self.assertEqual(over["scores"][PLAYER_2], 1)
+        self.assertIs(self.fsm.state, State.WAITING_FOR_PLAYERS)
+
+    def test_wrong_alias_still_game_full(self):
+        self.mid_game()
+        self.fsm.handle_disconnect(C1)
+        out = self.fsm.handle_connect("c9", make_connect("Mallory"))
+        self.assertEqual(payloads(out, "ERROR")[0]["code"], "GAME_FULL")
+        self.assertIsNone(self.fsm.seats[PLAYER_1])
+
+    def test_T28_both_drop_ends_series(self):
+        self.mid_game()
+        self.fsm.handle_disconnect(C1)
+        self.assertEqual(self.fsm.handle_disconnect(C2), [])
+        self.assertIs(self.fsm.state, State.WAITING_FOR_PLAYERS)
+        self.assertEqual(self.fsm.away, {})
+
+    def test_drop_during_intermission_resumes_next_round(self):
+        self.seat_both()
+        self.p1_wins_top_row()
+        self.fsm.handle_disconnect(C1)
+        self.clock.now += 30
+        self.assertEqual(self.fsm.handle_tick(self.clock.now), [])
+        out = self.fsm.handle_connect("c9", make_connect("Alice"))
+        self.assertIsNone(out[0].message["payload"]["active_player"])
+        self.clock.now += INTERMISSION_SECONDS
+        out = self.fsm.handle_tick(self.clock.now)
+        self.assertEqual(payloads(out, "GAME_START")[0]["round"], 2)
+
+    def test_forfeit_by_remaining_player_while_opponent_away(self):
+        self.mid_game()
+        self.fsm.handle_disconnect(C1)
+        out = self.fsm.handle_disconnect(C2, forfeit=True)
+        self.assertEqual(out, [])               # no socket left to tell
+        self.assertIs(self.fsm.state, State.WAITING_FOR_PLAYERS)
 
 
 if __name__ == "__main__":

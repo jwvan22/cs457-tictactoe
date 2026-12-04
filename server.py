@@ -2,7 +2,7 @@
 """CS 457 Tic-Tac-Toe server.
 
 Single-threaded, non-blocking server built on a selectors event loop
-(docs/concurrency_design.md). This module is the only layer that
+(sprint_2_concurrency.md). This module is the only layer that
 touches sockets. Framing and validation live in protocol/, and all game
 rules live in game/fsm.py, which returns Outbound actions that this
 loop performs.
@@ -81,7 +81,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 # ---------------------------------------------------------------------------
-# Per-connection record (concurrency_design.md section 2.1)
+# Per-connection record (sprint_2_concurrency.md section 2.1)
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -160,7 +160,7 @@ class GameServer:
                     if key.data is None:
                         self._accept(key.fileobj)
                     else:
-                        self._service(key.data, mask)
+                        self._safe_service(key.data, mask)
                 self._apply(self.fsm.handle_tick(time.monotonic()))
         except KeyboardInterrupt:
             log.info("Shutting down")
@@ -197,6 +197,19 @@ class GameServer:
 
     # -- service (section 3.4) ---------------------------------------------
 
+    def _safe_service(self, conn: Connection, mask: int) -> None:
+        """Service one socket so an unexpected bug cannot stop the server.
+
+        sprint_2_concurrency.md section 4.3: the exception is logged, that
+        client is dropped as a forfeit, and the loop carries on.
+        """
+        try:
+            self._service(conn, mask)
+        except Exception:                   # noqa: BLE001, last resort
+            log.exception("Unexpected error servicing %s, dropping it",
+                          conn.label())
+            self._client_disconnected(conn, forfeit=True)
+
     def _service(self, conn: Connection, mask: int) -> None:
         if conn.closed:
             return                          # stale event for a closed socket
@@ -211,7 +224,8 @@ class GameServer:
         except BlockingIOError:
             return                          # spurious wakeup
         except DISCONNECT_ERRORS as exc:
-            log.info("%s dropped (%s)", conn.label(), type(exc).__name__)
+            log.warning("%s dropped abruptly: caught %s", conn.label(),
+                        type(exc).__name__)
             self._client_disconnected(conn)
             return
         if not chunk:
@@ -228,7 +242,8 @@ class GameServer:
                 ErrorCode.MESSAGE_TOO_LARGE,
                 "Message exceeds 4096 bytes without a newline",
                 fatal=True), close_after=True)
-            self._apply(self.fsm.handle_disconnect(conn.conn_id))
+            self._apply(self.fsm.handle_disconnect(conn.conn_id,
+                                                   forfeit=True))
             return
 
         for frame in frames:
@@ -256,9 +271,10 @@ class GameServer:
             self._apply(self.fsm.handle_move(conn.conn_id, msg))
         elif msg_type is MsgType.DISCONNECT:
             # Blueprint 5.1: act on DISCONNECT immediately, ignore the EOF.
+            # A chosen exit forfeits; it does not start the grace period.
             log.info("%s sent DISCONNECT (%s)", conn.label(),
                      msg["payload"]["reason"] or "no reason")
-            self._client_disconnected(conn)
+            self._client_disconnected(conn, forfeit=True)
 
     # -- output (section 3.4) ----------------------------------------------
 
@@ -286,7 +302,7 @@ class GameServer:
             conn.close_after_flush = True
         if len(conn.outbuf) > MAX_OUTBUF_BYTES:
             log.warning("%s is not reading, dropping it", conn.label())
-            self._client_disconnected(conn)
+            self._client_disconnected(conn, forfeit=True)
             return
         self.sel.modify(conn.sock,
                         selectors.EVENT_READ | selectors.EVENT_WRITE,
@@ -299,8 +315,8 @@ class GameServer:
         except BlockingIOError:
             return                          # kernel buffer full, retry later
         except DISCONNECT_ERRORS as exc:
-            log.info("%s dropped during send (%s)", conn.label(),
-                     type(exc).__name__)
+            log.warning("%s dropped during send: caught %s", conn.label(),
+                        type(exc).__name__)
             self._client_disconnected(conn)
             return
         del conn.outbuf[:sent]
@@ -313,12 +329,18 @@ class GameServer:
 
     # -- teardown (section 3.6) --------------------------------------------
 
-    def _client_disconnected(self, conn: Connection) -> None:
-        """CLIENT_DISCONNECTED: tell the FSM, then close this socket."""
+    def _client_disconnected(self, conn: Connection,
+                             forfeit: bool = False) -> None:
+        """CLIENT_DISCONNECTED: tell the FSM, then close this socket.
+
+        With forfeit False (a reset, EOF, or keepalive failure) the FSM
+        holds the player's seat for the reconnect grace period instead
+        of ending the series (Sprint 5).
+        """
         if conn.closed:
             return
         conn.closed = True
-        actions = self.fsm.handle_disconnect(conn.conn_id)
+        actions = self.fsm.handle_disconnect(conn.conn_id, forfeit=forfeit)
         self._close(conn)
         self._apply(actions)
 

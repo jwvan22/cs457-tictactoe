@@ -183,5 +183,33 @@ class BuilderTests(unittest.TestCase):
         self.assertEqual(msg["payload"]["board"][0][0], "-")
 
 
+class ReconnectMessageTests(unittest.TestCase):
+    """Sprint 5 message types."""
+
+    def test_server_types_pass_client_side_validation(self):
+        from protocol.framing import encode_message
+        from protocol.messages import make_player_status, make_state_resume
+        for msg in (
+            make_state_resume("Player_1", "X", "Bob", [["-"] * 3] * 3,
+                              "Player_1", 0, None, 1,
+                              {"Player_1": 0, "Player_2": 0, "draws": 0},
+                              True),
+            make_player_status("Player_2", "Bob",
+                               "TEMPORARILY_DISCONNECTED", 60),
+        ):
+            frame = encode_message(msg)[:-1]
+            decoded = decode_and_validate(frame, sender_is_client=False)
+            self.assertEqual(decoded["msg_type"], msg["msg_type"])
+
+    def test_client_may_not_send_state_resume(self):
+        from protocol.framing import encode_message
+        from protocol.messages import make_player_status
+        frame = encode_message(make_player_status("Player_1", "A",
+                                                  "RECONNECTED"))[:-1]
+        with self.assertRaises(ProtocolError) as ctx:
+            decode_and_validate(frame, sender_is_client=True)
+        self.assertEqual(ctx.exception.code.value, "UNKNOWN_MSG_TYPE")
+
+
 if __name__ == "__main__":
     unittest.main()

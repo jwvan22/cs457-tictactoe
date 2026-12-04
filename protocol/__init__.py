@@ -1,4 +1,4 @@
 """Wire protocol package: framing and message validation.
 
-See docs/protocol_blueprint.md for the authoritative specification.
+See sprint_1_protocol.md for the authoritative specification.
 """

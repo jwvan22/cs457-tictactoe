@@ -15,6 +15,7 @@ Usage:
 import argparse
 import selectors
 import socket
+import struct
 import sys
 
 from protocol.framing import FrameReader, FrameTooLargeError, encode_message
@@ -153,9 +154,13 @@ def render_board(board: list) -> str:
 class GameClient:
     """Tracks what the server has told us and reacts to input."""
 
-    def __init__(self, sock: socket.socket, alias: str) -> None:
+    def __init__(self, sock: socket.socket, alias: str,
+                 rejoin_hint: str = "") -> None:
         self.sock = sock
         self.alias = alias
+        self.rejoin_hint = rejoin_hint
+        self.opponent_away = False
+        self.last_move_number = -1
         self.reader = FrameReader()
         self.sel = selectors.DefaultSelector()
         self.my_id: str | None = None
@@ -182,9 +187,12 @@ class GameClient:
         """Print the turn status line."""
         if not self.in_round:
             return
-        if self.active_player == self.my_id:
+        if self.opponent_away:
+            print(f"\n.. Game paused until {self.opponent} reconnects...",
+                  flush=True)
+        elif self.active_player == self.my_id:
             print(f"\n>> Your turn ({self.my_mark}). Enter row and column "
-                  "(for example: 1 2), or q to quit: ", end="", flush=True)
+                  "(for example: 1 2), or q to forfeit: ", end="", flush=True)
         else:
             print(f"\n.. Waiting for {self.opponent} to move...", flush=True)
 
@@ -211,8 +219,12 @@ class GameClient:
             self.active_player = payload["active_player"]
             self.in_round = self.active_player is not None
             last = payload["last_move"]
+            # A refresh after a reconnect repeats the same move number,
+            # so only announce a move the first time it is seen.
+            is_new = payload["move_number"] != self.last_move_number
+            self.last_move_number = payload["move_number"]
             print()
-            if last:
+            if last and is_new:
                 who = ("You" if last["player_id"] == self.my_id
                        else self.opponent)
                 print(f"{who} played row {last['row']}, "
@@ -232,6 +244,36 @@ class GameClient:
         elif msg_type is MsgType.GAME_OVER:
             self.in_round = False
             self.show_game_over(payload)
+
+        elif msg_type is MsgType.STATE_RESUME:
+            # Sprint 5: this process is new, so learn everything again.
+            self.my_id = payload["your_id"]
+            self.my_mark = payload["your_mark"]
+            self.opponent = payload["opponent_alias"]
+            self.active_player = payload["active_player"]
+            self.in_round = self.active_player is not None
+            self.opponent_away = not payload["opponent_connected"]
+            self.last_move_number = payload["move_number"]
+            print(f"\n=== STATE_RESUME: rejoined round {payload['round']} "
+                  f"as {self.my_id} ({self.my_mark}) vs {self.opponent}, "
+                  f"move {payload['move_number']} ===")
+            print(render_board(payload["board"]))
+            print(self.scoreline(payload["scores"], payload["round"]))
+            if not self.in_round:
+                print("Between rounds. The next round starts shortly...",
+                      flush=True)
+            self.prompt()
+
+        elif msg_type is MsgType.PLAYER_STATUS:
+            if payload["status"] == "TEMPORARILY_DISCONNECTED":
+                self.opponent_away = True
+                print(f"\n[server] {payload['alias']} disconnected. "
+                      f"Holding the game for {payload['grace_seconds']} "
+                      "seconds while they reconnect...", flush=True)
+            else:
+                self.opponent_away = False
+                print(f"\n[server] {payload['alias']} reconnected. "
+                      "Resuming the game.", flush=True)
 
     def show_game_over(self, payload: dict) -> None:
         result, winner = payload["result"], payload["winner"]
@@ -284,6 +326,25 @@ class GameClient:
         print("\nYou left the game.")
         self.stop(0)
 
+    def drop(self) -> None:
+        """Ctrl+C: leave abruptly, without DISCONNECT (Sprint 5 demo).
+
+        SO_LINGER with a zero timeout makes close() send a TCP RST
+        instead of a FIN, so the server sees ConnectionResetError and
+        holds this player's seat for the reconnect grace period. Typing
+        q is the way to forfeit on purpose.
+        """
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                 struct.pack("ii", 1, 0))
+        except OSError:
+            pass
+        print("\n[!] Connection dropped (Ctrl+C). The server is holding "
+              "your seat.")
+        if self.rejoin_hint:
+            print(f"    Rejoin with: {self.rejoin_hint}", flush=True)
+        self.stop(130)
+
     def stop(self, code: int) -> None:
         self.running = False
         self.exit_code = code
@@ -335,7 +396,7 @@ class GameClient:
                     if not self.running:
                         break
         except KeyboardInterrupt:
-            self.quit("user quit")
+            self.drop()
         except LOST_ERRORS:
             print("\n[ERROR] Connection to the server was lost.",
                   file=sys.stderr)
@@ -367,7 +428,9 @@ def main(argv: list[str] | None = None) -> None:
     sock = connect(server_ip, args.port, args.hostname)
     print(f"Connected to {args.hostname} ({server_ip}) port {args.port} "
           f"as {alias}.", flush=True)
-    sys.exit(GameClient(sock, alias).run())
+    hint = (f"python3 client.py -i {args.hostname} -p {args.port} "
+            f"-n {alias}")
+    sys.exit(GameClient(sock, alias, rejoin_hint=hint).run())
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 **Project:** cs457-tictactoe
 **Author:** Jake VanAllen
 **Sprint:** 2 (Game Behavior and Server Concurrency Architecture)
-**Companion documents:** [`protocol_blueprint.md`](protocol_blueprint.md), [`fsm_specification.md`](fsm_specification.md)
+**Companion documents:** [`sprint_1_protocol.md`](sprint_1_protocol.md), [`sprint_1_fsm.md`](sprint_1_fsm.md)
 
 This document defines how the Tic-Tac-Toe server handles several client connections at once without blocking, how the game state is kept consistent while those connections are serviced, and how moves, turns, and scores are pushed to both players. Message formats, error codes, and state names are defined in the companion documents and are referenced here, not redefined.
 
@@ -35,7 +35,7 @@ The server is split into three layers so that only one layer ever touches socket
 |---|---|---|---|
 | Event loop | `server.py` | Owns the selector, accepts connections, reads and writes bytes, runs timers, closes sockets. | Yes, and it is the only layer that does. |
 | Framing and validation | `protocol/framing.py`, `protocol/messages.py` | Splits the byte stream into newline-delimited frames, decodes JSON, validates the envelope and payload schema. | No |
-| Game logic | `game/fsm.py` (`GameFSM`) | Implements the state machine in `fsm_specification.md`. Returns a list of `Outbound(conn_id, message, close_after)` items describing what to send. | No |
+| Game logic | `game/fsm.py` (`GameFSM`) | Implements the state machine in `sprint_1_fsm.md`. Returns a list of `Outbound(conn_id, message, close_after)` items describing what to send. | No |
 
 The event loop calls `GameFSM` and then performs whatever I/O the returned `Outbound` list asks for. Because `GameFSM` never performs I/O itself, it can never block, and it can be unit tested without a network.
 
@@ -175,6 +175,7 @@ The game uses two timers, both kept as deadlines in the game context rather than
 |---|---|---|---|
 | Intermission | `next_round_at` | 3 seconds after a round ends with both players still seated | Next round starts (FSM T21). |
 | Turn limit | `turn_deadline` | The active player has not sent a valid `MOVE` within 120 seconds | Treated as a disconnect of the active player, so the opponent wins by forfeit (FSM T13). |
+| Reconnect grace (Sprint 5) | `away[player_id]` | A player dropped without `DISCONNECT` and has not reconnected within 60 seconds | The absent player forfeits (FSM T27). While any grace timer is running, `turn_deadline` and `next_round_at` are paused. |
 
 `next_timer_delay()` returns the time until the earliest pending deadline, so `select()` wakes up exactly when a timer is due and the loop never polls.
 
@@ -304,7 +305,7 @@ A rejected move changes nothing: not the board, not `active_player`, not `move_n
 
 ### 6.1 Series Play
 
-Players stay connected after a round ends. Three seconds later the server starts the next round automatically, swapping marks so that each player alternates between `X` and `O`. Since `X` always moves first, the first move alternates between the players. The series continues until a player leaves. The full message changes are in `protocol_blueprint.md` sections 3.4, 3.6, and 3.9.
+Players stay connected after a round ends. Three seconds later the server starts the next round automatically, swapping marks so that each player alternates between `X` and `O`. Since `X` always moves first, the first move alternates between the players. The series continues until a player leaves. The full message changes are in `sprint_1_protocol.md` sections 3.4, 3.6, and 3.9.
 
 ### 6.2 Score Storage
 
@@ -495,6 +496,13 @@ Series play and the event loop required these updates to the Sprint 1 specificat
 
 | Document | Change |
 |---|---|
-| `protocol_blueprint.md` | Added `round` and `scores` to `GAME_START` and `STATE_UPDATE`. Added `round`, `scores`, and `series_continues` to `GAME_OVER`. Marks now alternate each round. Connections stay open between rounds. Replaced the 120-second idle timeout with a turn timer and TCP keepalive. Server writes use buffered `send()` instead of `sendall()`. |
-| `fsm_specification.md` | `GAME_OVER` now holds during the intermission. Added transitions T20 through T23 for the intermission, the next round, and the end of the series. Added `round`, `scores`, `marks`, `next_round_at`, and `turn_deadline` to the game context. `CLEANUP` resets scores. |
+| `sprint_1_protocol.md` | Added `round` and `scores` to `GAME_START` and `STATE_UPDATE`. Added `round`, `scores`, and `series_continues` to `GAME_OVER`. Marks now alternate each round. Connections stay open between rounds. Replaced the 120-second idle timeout with a turn timer and TCP keepalive. Server writes use buffered `send()` instead of `sendall()`. |
+| `sprint_1_fsm.md` | `GAME_OVER` now holds during the intermission. Added transitions T20 through T23 for the intermission, the next round, and the end of the series. Added `round`, `scores`, `marks`, `next_round_at`, and `turn_deadline` to the game context. `CLEANUP` resets scores. |
 | `ai_prompts.md` | Updated framing and exception rules for non-blocking sockets, and added `handle_tick()` to the `GameFSM` interface. |
+
+## 10. Sprint 5 Addition: Stateful Reconnection
+
+Reconnection fits the event loop without new threads or locks. When `_read()` or `_flush()` catches `ConnectionResetError`, `BrokenPipeError`, `ConnectionAbortedError`, or `TimeoutError`, or `recv()` returns EOF, the server still unregisters and closes that socket at once, exactly as in section 3.6. What changed is the FSM's response: unless the player sent `DISCONNECT`, `handle_disconnect()` keeps the seat and the whole game context, sets the seat's connection to none, and adds a grace deadline to `away`. `next_deadline()` includes that deadline, so `select()` wakes up when it expires and `handle_tick()` can forfeit the absent player.
+
+A returning client is just a new accepted connection. Its `CONNECT` reaches `handle_connect()`, which matches the alias against `away` and points the seat at the new connection ID. The game context never moves, so the board, scores, round, and turn survive by construction. Because handlers still run one at a time on one thread, the drop, the resume, and the grace timer can never interleave, and no locking is needed.
+

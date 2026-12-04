@@ -1,9 +1,9 @@
 """Message vocabulary, validation, and builders.
 
-Implements sections 2, 3, and 6 of protocol_blueprint.md. Validation
+Implements sections 2, 3, and 6 of sprint_1_protocol.md. Validation
 here covers structure only: the envelope, the message type, and each
 payload's shape. Game-state rules such as turn order and occupied cells
-belong to the FSM (fsm_specification.md section 5).
+belong to the FSM (sprint_1_fsm.md section 5).
 """
 
 import json
@@ -18,7 +18,11 @@ MAX_REASON_LENGTH = 64
 
 
 class MsgType(str, Enum):
-    """The eight message types defined in blueprint section 3.1."""
+    """The ten message types defined in blueprint section 3.1.
+
+    STATE_RESUME and PLAYER_STATUS were added in Sprint 5 for stateful
+    reconnection (blueprint sections 3.10 and 3.11).
+    """
 
     CONNECT = "CONNECT"
     LOBBY_WAIT = "LOBBY_WAIT"
@@ -28,13 +32,19 @@ class MsgType(str, Enum):
     ERROR = "ERROR"
     DISCONNECT = "DISCONNECT"
     GAME_OVER = "GAME_OVER"
+    STATE_RESUME = "STATE_RESUME"
+    PLAYER_STATUS = "PLAYER_STATUS"
 
 
 CLIENT_TYPES = frozenset({MsgType.CONNECT, MsgType.MOVE, MsgType.DISCONNECT})
 
 
 class ErrorCode(str, Enum):
-    """The eleven error codes defined in blueprint section 3.7."""
+    """The twelve error codes defined in blueprint section 3.7.
+
+    OPPONENT_AWAY was added in Sprint 5: a move is rejected while the
+    game is paused for a disconnected opponent.
+    """
 
     MALFORMED_MESSAGE = "MALFORMED_MESSAGE"
     UNKNOWN_MSG_TYPE = "UNKNOWN_MSG_TYPE"
@@ -47,6 +57,7 @@ class ErrorCode(str, Enum):
     ALREADY_CONNECTED = "ALREADY_CONNECTED"
     GAME_FULL = "GAME_FULL"
     MESSAGE_TOO_LARGE = "MESSAGE_TOO_LARGE"
+    OPPONENT_AWAY = "OPPONENT_AWAY"
 
 
 class ProtocolError(Exception):
@@ -73,7 +84,7 @@ def decode_and_validate(frame: bytes, sender_is_client: bool) -> dict:
     Checks run in the order of blueprint section 6 and stop at the first
     failure. When sender_is_client is True, only CONNECT, MOVE, and
     DISCONNECT are accepted and their payloads are checked. When False
-    (the client reading server frames), any of the eight types passes.
+    (the client reading server frames), any server type passes.
     """
     malformed = ErrorCode.MALFORMED_MESSAGE
 
@@ -258,4 +269,40 @@ def make_game_over(result: str, winner: str | None,
         "round": round_number,
         "scores": dict(scores),
         "series_continues": series_continues,
+    })
+
+
+def make_state_resume(your_id: str, your_mark: str, opponent_alias: str,
+                      board: list, active_player: str | None,
+                      move_number: int, last_move: dict | None,
+                      round_number: int, scores: dict,
+                      opponent_connected: bool) -> dict:
+    """STATE_RESUME (3.10), sent only to a player who just reconnected.
+
+    It carries everything GAME_START and STATE_UPDATE would have told
+    the player, so a fresh client.py process can redraw the game.
+    """
+    return _envelope(MsgType.STATE_RESUME, SERVER_ID, {
+        "your_id": your_id,
+        "your_mark": your_mark,
+        "opponent_alias": opponent_alias,
+        "board": [list(row) for row in board],
+        "active_player": active_player,
+        "move_number": move_number,
+        "last_move": dict(last_move) if last_move else None,
+        "round": round_number,
+        "scores": dict(scores),
+        "opponent_connected": opponent_connected,
+    })
+
+
+def make_player_status(player_id: str, alias: str, status: str,
+                       grace_seconds: int | None = None) -> dict:
+    """PLAYER_STATUS (3.11), tells a player their opponent dropped or
+    came back. status is TEMPORARILY_DISCONNECTED or RECONNECTED."""
+    return _envelope(MsgType.PLAYER_STATUS, SERVER_ID, {
+        "player_id": player_id,
+        "alias": alias,
+        "status": status,
+        "grace_seconds": grace_seconds,
     })

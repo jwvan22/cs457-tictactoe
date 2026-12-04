@@ -3,7 +3,7 @@
 **Project:** cs457-tictactoe
 **Author:** Jake VanAllen
 **Sprint:** 1 (Protocol and FSM Design)
-**Governing specifications:** [`protocol_blueprint.md`](protocol_blueprint.md), [`fsm_specification.md`](fsm_specification.md)
+**Governing specifications:** [`sprint_1_protocol.md`](../sprint_1_protocol.md), [`sprint_1_fsm.md`](../sprint_1_fsm.md)
 
 This document records how AI coding assistants are used on this project and how they are constrained so that generated code implements this project's protocol exactly, rather than generic socket boilerplate. The blueprint and FSM specification are the contract. An AI tool is treated as a junior developer who must implement that contract and nothing else.
 
@@ -13,7 +13,7 @@ This document records how AI coding assistants are used on this project and how 
 
 Six rules govern every AI-assisted coding session.
 
-1. **Spec first, always.** The full text of `protocol_blueprint.md`, and `fsm_specification.md` when relevant, is pasted into the session before any request. The model is told the documents are authoritative and that it may not invent anything they do not define.
+1. **Spec first, always.** The full text of `sprint_1_protocol.md`, and `sprint_1_fsm.md` when relevant, is pasted into the session before any request. The model is told the documents are authoritative and that it may not invent anything they do not define.
 2. **One function or module per request.** Prompts ask for a single, named unit with a fixed signature, never "write the server" or "write a game." Small requests are easier to verify line by line.
 3. **Closed vocabularies.** Message types, field names, error codes, and state names are listed explicitly in the prompt. Anything outside those lists must be rejected by the generated code.
 4. **Standard library only.** No third-party packages. Only `socket`, `json`, `threading`, `selectors`, `enum`, `time`, `logging`, and `unittest` are allowed unless a later sprint approves otherwise.
@@ -29,7 +29,7 @@ This prompt opens every session. The specification documents are pasted where in
 ```text
 You are implementing one component of a two-player networked Tic-Tac-Toe game
 in Python 3.12 for a computer networks course. The attached documents
-protocol_blueprint.md and fsm_specification.md are the complete and
+sprint_1_protocol.md and sprint_1_fsm.md are the complete and
 authoritative specification. Follow them exactly.
 
 Hard constraints:
@@ -100,7 +100,7 @@ FrameReader must not touch sockets. Socket I/O lives elsewhere.
 Tests must cover: two frames in one chunk, one frame split across three
 chunks, a chunk ending exactly on b"\n", an empty chunk, and the
 4096-byte overflow case. Use the wire examples from section 1.4 of
-protocol_blueprint.md as test data.
+sprint_1_protocol.md as test data.
 ```
 
 ### 3.2 Message Validation
@@ -112,7 +112,7 @@ Write module protocol/messages.py containing:
 2. An Enum ErrorCode with exactly the eleven error codes.
 3. class ProtocolError(Exception) carrying an ErrorCode and a detail string.
 4. decode_and_validate(frame: bytes, sender_is_client: bool) -> dict
-   Apply the checks in section 6 of protocol_blueprint.md in that exact
+   Apply the checks in section 6 of sprint_1_protocol.md in that exact
    order and raise ProtocolError with the code for the first failure.
    When sender_is_client is True, only CONNECT, MOVE, and DISCONNECT are
    allowed; any other valid type raises UNKNOWN_MSG_TYPE.
@@ -134,7 +134,7 @@ one failing case per error code that this module can raise.
 
 ```text
 Write module game/fsm.py containing class GameFSM that implements
-fsm_specification.md. It holds the game context from section 2 and exposes:
+sprint_1_fsm.md. It holds the game context from section 2 and exposes:
 
   handle_connect(conn_id: str, msg: dict) -> list[Outbound]
   handle_move(conn_id: str, msg: dict) -> list[Outbound]
@@ -182,7 +182,7 @@ If generated code shows this pattern, the follow-up prompt is:
 
 ```text
 Your receiver assumes one recv() returns exactly one JSON message. That
-violates section 1.3 of protocol_blueprint.md. Rewrite it using a
+violates section 1.3 of sprint_1_protocol.md. Rewrite it using a
 persistent bytearray buffer that accumulates chunks and extracts frames
 only at b"\n", keeping any trailing partial frame for the next call. Add
 tests for two frames in one chunk and one frame split across two chunks.

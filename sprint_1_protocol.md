@@ -2,7 +2,7 @@
 
 **Project:** cs457-tictactoe
 **Author:** Jake VanAllen
-**Sprint:** 1 (Protocol and FSM Design), revised in Sprint 2 for series play and non-blocking I/O
+**Sprint:** 1 (Protocol and FSM Design), revised in Sprint 2 for series play and non-blocking I/O, and in Sprint 5 for stateful reconnection
 **Target Server Domain:** `server.vanallen.edu`
 
 This document defines the application-layer protocol spoken between the Tic-Tac-Toe server and its two clients. It is the single source of truth for message structure, framing, validation, and connection termination. Any code that reads or writes protocol messages, whether written by hand or generated with AI assistance, must conform to this document exactly.
@@ -125,6 +125,8 @@ Every message, in both directions, uses the same four top-level fields. No other
 | `ERROR` | Server to Client | Reject a message and explain why. |
 | `DISCONNECT` | Client to Server | Announce an intentional quit. |
 | `GAME_OVER` | Server to both Clients | Announce the final outcome. |
+| `STATE_RESUME` | Server to returning Client | Sprint 5. Give a reconnecting player the full held game state. |
+| `PLAYER_STATUS` | Server to Client | Sprint 5. Tell a player that the opponent dropped or came back. |
 
 ### 3.2 CONNECT (Client to Server)
 
@@ -233,6 +235,7 @@ Sent only to the client whose message was rejected.
 | `ALREADY_CONNECTED` | No | A second `CONNECT` arrives on a connection that has already joined. |
 | `GAME_FULL` | Yes | A third client attempts to join while two players are seated. |
 | `MESSAGE_TOO_LARGE` | Yes | Receive buffer exceeds 4096 bytes without a frame terminator. |
+| `OPPONENT_AWAY` | No | Sprint 5. `MOVE` received while the game is paused for a disconnected opponent. |
 
 ```json
 {"msg_type":"ERROR","player_id":"SERVER","payload":{"code":"OUT_OF_TURN","detail":"It is Player_2's turn","fatal":false},"timestamp":1727000006}
@@ -271,6 +274,42 @@ Sent to both players at the end of every round, and to the remaining player when
 
 The server checks for a win before checking for a draw, so a move that fills the last cell and completes a line is reported as a `WIN`.
 
+### 3.10 STATE_RESUME (Server to returning Client)
+
+Added in Sprint 5. Sent only to a player whose `CONNECT` reclaimed a held seat (Section 5.7). A new `client.py` process knows nothing about the game, so this message carries everything `GAME_START` and `STATE_UPDATE` would have told it.
+
+| Payload field | Type | Constraints |
+|---|---|---|
+| `your_id` | string | `"Player_1"` or `"Player_2"`, the same seat as before the drop. |
+| `your_mark` | string | `"X"` or `"O"` for the current round. |
+| `opponent_alias` | string | The opponent's alias. |
+| `board` | array | The held board. |
+| `active_player` | string or null | Whose turn it is, or `null` during the intermission. |
+| `move_number` | integer | Moves played so far this round. |
+| `last_move` | object or null | Same shape as in `STATE_UPDATE`. |
+| `round` | integer | Current round. |
+| `scores` | object | Series totals so far. |
+| `opponent_connected` | boolean | `false` if the opponent is also in a grace period. |
+
+```json
+{"msg_type":"STATE_RESUME","player_id":"SERVER","payload":{"your_id":"Player_1","your_mark":"X","opponent_alias":"Bob","board":[["X","-","-"],["-","O","-"],["-","-","-"]],"active_player":"Player_1","move_number":2,"last_move":{"player_id":"Player_2","row":1,"col":1},"round":1,"scores":{"Player_1":0,"Player_2":0,"draws":0},"opponent_connected":true},"timestamp":1727000040}
+```
+
+### 3.11 PLAYER_STATUS (Server to Client)
+
+Added in Sprint 5. Sent to the connected player when the opponent drops without `DISCONNECT`, and again when the opponent reconnects. After `RECONNECTED`, the server also sends a `STATE_UPDATE` so both screens match.
+
+| Payload field | Type | Constraints |
+|---|---|---|
+| `player_id` | string | The player whose status changed. |
+| `alias` | string | That player's alias. |
+| `status` | string | `"TEMPORARILY_DISCONNECTED"` or `"RECONNECTED"`. |
+| `grace_seconds` | integer or null | Seconds the seat is held, for `TEMPORARILY_DISCONNECTED`. `null` otherwise. |
+
+```json
+{"msg_type":"PLAYER_STATUS","player_id":"SERVER","payload":{"player_id":"Player_1","alias":"Alice","status":"TEMPORARILY_DISCONNECTED","grace_seconds":60},"timestamp":1727000035}
+```
+
 ---
 
 ## 4. Example Session on the Wire
@@ -298,7 +337,7 @@ S -> C1  {"msg_type":"GAME_OVER","player_id":"SERVER","payload":{"result":"FORFE
 
 ## 5. Connection Termination and Socket Lifecycle
 
-The server must detect every way a connection can end and route each one into the state machine defined in `fsm_specification.md`. All three paths below produce the same internal event, `CLIENT_DISCONNECTED(player_id)`, so the FSM handles a disconnect the same way no matter how it was detected.
+The server must detect every way a connection can end and route each one into the state machine defined in `sprint_1_fsm.md`. All three paths below produce the same internal event, `CLIENT_DISCONNECTED(player_id)`, so the FSM handles a disconnect the same way no matter how it was detected.
 
 ### 5.1 Graceful Application Disconnect
 
@@ -330,9 +369,11 @@ If a client is killed (`kill -9`), loses power, or loses its network path (for e
 | `ConnectionAbortedError` | The local stack aborted the connection. |
 | `TimeoutError` | TCP keepalive probes to the peer went unanswered. |
 
-A silent link failure produces no packets at all. An application idle timeout cannot detect it reliably, because the waiting player legitimately sends nothing while the opponent thinks. Every client socket therefore enables **TCP keepalive** (first probe after 30 seconds idle, then every 10 seconds, giving up after 3 missed probes), so a dead peer is detected within about 60 seconds. Separately, the active player has a **120 second turn limit**. If no valid `MOVE` arrives in time, the server treats it as a disconnect of that player. Both cases are handled as an abrupt disconnect. See `concurrency_design.md` section 3.6.
+A silent link failure produces no packets at all. An application idle timeout cannot detect it reliably, because the waiting player legitimately sends nothing while the opponent thinks. Every client socket therefore enables **TCP keepalive** (first probe after 30 seconds idle, then every 10 seconds, giving up after 3 missed probes), so a dead peer is detected within about 60 seconds. Separately, the active player has a **120 second turn limit**. If no valid `MOVE` arrives in time, the server treats it as a disconnect of that player. Both cases are handled as an abrupt disconnect. See `sprint_2_concurrency.md` section 3.6.
 
 ### 5.4 Server Response to a Disconnect
+
+Sprint 5 note: the table below now applies to a chosen exit (`DISCONNECT`), a turn timeout, an oversized frame, or a grace period that runs out. A drop without `DISCONNECT` during a round or the intermission (EOF, RST, or keepalive failure) first holds the seat, as described in Section 5.7.
 
 | Game state when the disconnect occurs | Server action |
 |---|---|
@@ -345,13 +386,23 @@ If sending `GAME_OVER` to the remaining player also fails, the server logs the f
 
 ### 5.5 Client Response to Server Loss
 
-If the client's `recv()` returns `b""` or raises one of the exceptions above before a `GAME_OVER` arrives, the client prints that the connection to the server was lost and exits cleanly. Clients never attempt to reconnect to a game in progress.
+If the client's `recv()` returns `b""` or raises one of the exceptions above before a `GAME_OVER` arrives, the client prints that the connection to the server was lost and exits cleanly. Reconnection is started by the user re-running `client.py` with the same alias (Section 5.7). The client does not retry automatically.
 
 ### 5.6 End of a Round and End of the Series
 
 When a round ends with a win or draw, the server sends `GAME_OVER` with `series_continues: true` and keeps both connections open. After a 3 second intermission it clears the board, swaps marks, and sends a new `GAME_START`. Clients keep their sockets open and wait for it.
 
 The series ends only when a player leaves. The remaining player receives `GAME_OVER` with `series_continues: false`, and the server closes both client sockets, resets the board, seats, round, and scores, and returns to waiting for players. The listening socket stays open throughout, so a new pair of clients can start a new series without restarting the server. A client closes its own socket when it receives `GAME_OVER` with `series_continues: false`. Either side may close first, and both orders are handled by the EOF rule.
+
+### 5.7 Stateful Disconnect and Reconnect (Sprint 5)
+
+**Hold.** When a seated player's socket ends without `DISCONNECT` while a round or intermission is in progress, the server does not crash or delete the game. It marks the player `TEMPORARILY_DISCONNECTED`, keeps the board, scores, round, marks, and active turn in memory, pauses the 120 second turn timer and the intermission timer, and starts a 60 second grace timer. The opponent receives `PLAYER_STATUS` `TEMPORARILY_DISCONNECTED`. While the game is paused, a `MOVE` from the opponent receives `ERROR` `OPPONENT_AWAY`.
+
+**Resume.** If a `CONNECT` arrives whose alias matches the held seat, the server attaches the new socket to that seat. The returning player receives `STATE_RESUME`. The opponent receives `PLAYER_STATUS` `RECONNECTED` followed by `STATE_UPDATE`. The turn timer restarts at a full 120 seconds, or the intermission timer restarts at 3 seconds, and play continues. A `CONNECT` with any other alias still receives fatal `GAME_FULL`.
+
+**Expiry.** If the grace timer runs out, the absent player forfeits. During a round the opponent gets the point, and during the intermission scores are unchanged. The opponent receives `GAME_OVER` `FORFEIT` with `series_continues: false`, and the server resets. If both players drop, the series ends at once, because no one is left to resume it.
+
+**Client behavior.** Pressing Ctrl+C closes the socket with `SO_LINGER` set to zero, so the kernel sends a TCP RST instead of a FIN and no `DISCONNECT` is sent. The server sees `ConnectionResetError` and holds the seat. Typing `q` sends `DISCONNECT` and forfeits on purpose. Closing the terminal window ends the process, the kernel sends a FIN, and the server sees EOF, which also holds the seat.
 
 ---
 
@@ -364,4 +415,4 @@ Incoming frames are checked in this order. The first failing check determines th
 3. Exactly the four envelope fields are present with the types in Section 2. Otherwise `MALFORMED_MESSAGE`.
 4. `msg_type` is a type the client is allowed to send: `CONNECT`, `MOVE`, or `DISCONNECT`. Otherwise `UNKNOWN_MSG_TYPE`.
 5. The payload matches that message's schema in Section 3. Otherwise the message-specific code (`INVALID_ALIAS` or `MALFORMED_MESSAGE`). For `MOVE`, this check only rejects extra payload fields. The `row` and `col` values are checked in step 6, after `PLAYER_MISMATCH` and `OUT_OF_TURN`, following the order in Section 3.5.
-6. The message is legal in the current game state, as defined in `fsm_specification.md`. Otherwise the state-specific code (`NOT_IN_GAME`, `OUT_OF_TURN`, `CELL_OCCUPIED`, and so on).
+6. The message is legal in the current game state, as defined in `sprint_1_fsm.md`. Otherwise the state-specific code (`NOT_IN_GAME`, `OUT_OF_TURN`, `CELL_OCCUPIED`, and so on).

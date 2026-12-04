@@ -1,4 +1,4 @@
-"""Newline-delimited JSON framing (protocol_blueprint.md section 1.3).
+"""Newline-delimited JSON framing (sprint_1_protocol.md section 1.3).
 
 This module turns message dictionaries into wire frames and turns a raw
 TCP byte stream back into complete frames. It never touches sockets, so
