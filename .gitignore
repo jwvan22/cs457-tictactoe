@@ -22,4 +22,5 @@ Thumbs.db
 
 # Project artifacts
 *.pcap
+!sprint_*.pcap
 *.log
